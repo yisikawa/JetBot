@@ -2,18 +2,50 @@ import json
 import os
 import time
 
+import cv2
+import tornado.gen
 import tornado.ioloop
+import tornado.iostream
 import tornado.web
 import tornado.websocket
 
 from jetbot import Robot
+
+try:
+    from jetbot import Camera
+except ImportError:
+    Camera = None
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
 WATCHDOG_TIMEOUT = 0.8  # seconds without a keep-alive command -> auto stop
 WATCHDOG_INTERVAL_MS = 200
 
+STREAM_WIDTH = 640
+STREAM_HEIGHT = 480
+STREAM_FPS = 15
+JPEG_QUALITY = 70
+
 robot = Robot()
+
+frame_state = {"bytes": None, "version": 0}
+camera = None
+
+if Camera is not None:
+    try:
+        camera = Camera.instance(width=STREAM_WIDTH, height=STREAM_HEIGHT, fps=STREAM_FPS)
+
+        def _on_camera_frame(change):
+            ok, jpg = cv2.imencode(".jpg", change["new"], [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY])
+            if ok:
+                frame_state["bytes"] = jpg.tobytes()
+                frame_state["version"] += 1
+
+        camera.observe(_on_camera_frame, names="value")
+        print("camera stream ready")
+    except Exception as e:
+        camera = None
+        print("camera unavailable:", e)
 
 
 class ControlWebSocket(tornado.websocket.WebSocketHandler):
@@ -81,9 +113,38 @@ class MainHandler(tornado.web.RequestHandler):
             self.write(f.read())
 
 
+class StreamHandler(tornado.web.RequestHandler):
+    async def get(self):
+        if camera is None:
+            self.set_status(503)
+            self.write("camera unavailable")
+            return
+
+        self.set_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+        self.set_header("Cache-Control", "no-cache, private")
+        self.set_header("Pragma", "no-cache")
+
+        last_version = -1
+        try:
+            while True:
+                if frame_state["version"] != last_version and frame_state["bytes"]:
+                    last_version = frame_state["version"]
+                    jpg = frame_state["bytes"]
+                    self.write(b"--frame\r\n")
+                    self.write(b"Content-Type: image/jpeg\r\n")
+                    self.write(("Content-Length: %d\r\n\r\n" % len(jpg)).encode())
+                    self.write(jpg)
+                    self.write(b"\r\n")
+                    await self.flush()
+                await tornado.gen.sleep(1.0 / STREAM_FPS)
+        except tornado.iostream.StreamClosedError:
+            pass
+
+
 def make_app():
     return tornado.web.Application([
         (r"/ws", ControlWebSocket),
+        (r"/stream", StreamHandler),
         (r"/", MainHandler),
     ])
 
